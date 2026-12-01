@@ -1,8 +1,7 @@
 """Decide whether the focused window may receive Ctrl+C.
 
-Terminals never receive a key. Ctrl+C there is SIGINT, and Ctrl+Shift+C
-reaches the shell as Ctrl+C when nothing is selected. A terminal highlight
-is read from the accessible text selection instead.
+Terminals are not sent Ctrl+C. That is SIGINT. A terminal selection is
+read from the clipboard, or copied with Ctrl+Shift+C.
 """
 
 from __future__ import annotations
@@ -53,9 +52,10 @@ def classify_surface(
 ) -> str:
     """Return how the focused window's selection can be read.
 
-    "terminal" windows are not sent a key. "editable" windows are asked
-    with Ctrl+C. Every other window is read from PRIMARY and never receives
-    a key. PRIMARY that only repeats another window's clipboard is ignored.
+    "terminal" windows are read from the clipboard, or copied with
+    Ctrl+Shift+C. "editable" windows are asked with Ctrl+C. Every other
+    window is read from PRIMARY and never receives a key. PRIMARY that
+    only repeats another window's clipboard is ignored.
     """
     names = window_names(instance, klass)
     if names & TERMINAL_WM_CLASSES:

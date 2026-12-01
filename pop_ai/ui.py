@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import os
+import signal
 import threading
 
 import gi
@@ -18,18 +19,32 @@ from pop_ai.deepseek import DeepSeekError, assistant_message, complete
 from pop_ai.prompt import (
     append_question,
     finish_turn,
+    initial_text,
     parse_command,
     plain_reply,
     session_file,
     source_note,
 )
-from pop_ai.x11util import pointer_position
+from pop_ai.windows import classify_surface
+from pop_ai.x11util import X11Error, active_window, capture_selection, pointer_position, release_modifiers
 
 HINT_IDLE = "Enter 发送，Shift+Enter 换行，Esc 关闭\n/save 保存会话，/clear 清除会话"
 HINT_WAIT = "正在回复，可先输入下一句\n回复后 Enter 发送，Esc 关闭"
 TITLE = f"pop-ai (v{__version__})"
 INPUT_HEIGHT = 96
+MARK_MINIMIZE = "−"
+MARK_MAXIMIZE = "□"
+MARK_RESTORE = "❐"
 _live = 0
+
+
+def wake_should_hide(mapped: bool, ours_focused: bool) -> bool:
+    """Hide only when this popup is on screen and already has the keyboard.
+
+    A shortcut pressed in another window copies that window's selection and
+    shows the popup, even if the popup was already visible beside it.
+    """
+    return mapped and ours_focused
 
 
 class WrappingTextView(Gtk.TextView):
@@ -69,6 +84,9 @@ class Popup:
         self._drag_offset: tuple[float, float] | None = None
         self._pointer_grabbed = False
         self._shaped = (0, 0)
+        self._maximized = False
+        self._normal_size = (cfg.width, cfg.height)
+        self._wake_source = 0
 
         self.window = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
         self.window.set_name("pop-ai")
@@ -93,6 +111,7 @@ class Popup:
         self.window.connect("button-release-event", self._on_drag_release)
         self.window.connect("motion-notify-event", self._on_drag_motion)
         self.window.connect("size-allocate", self._on_size_allocate)
+        self.window.connect("window-state-event", self._on_window_state)
         self.window.connect("destroy", self._on_destroy)
         self.window.connect("delete-event", lambda *_args: self._finish() or True)
 
@@ -101,17 +120,21 @@ class Popup:
         self.drag_bar.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
         self.drag_bar.connect("button-press-event", self._on_drag_press)
         self.drag_bar.connect("realize", lambda _widget: self._install_drag_cursor())
-        header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
         header.set_border_width(6)
         self.title = Gtk.Label(label=TITLE, xalign=0)
         self.title.set_hexpand(True)
         self.title.set_halign(Gtk.Align.START)
         self.title.set_valign(Gtk.Align.CENTER)
         self.title.get_style_context().add_class("title")
+        self.minimize_button = self._header_button(MARK_MINIMIZE, self._hide_window)
+        self.maximize_button = self._header_button(MARK_MAXIMIZE, self._toggle_maximize)
+        self.maximize_button.get_style_context().add_class("maximize")
         self.close_button = self._header_button("×", lambda _button: self._finish())
-        self.close_button.get_style_context().add_class("close")
         header.pack_start(self.title, True, True, 0)
         header.pack_end(self.close_button, False, False, 0)
+        header.pack_end(self.maximize_button, False, False, 0)
+        header.pack_end(self.minimize_button, False, False, 0)
         self.drag_bar.add(header)
 
         self.scroll = Gtk.ScrolledWindow()
@@ -227,6 +250,7 @@ class Popup:
         button.set_relief(Gtk.ReliefStyle.NONE)
         button.set_can_focus(False)
         button.set_valign(Gtk.Align.CENTER)
+        button.get_style_context().add_class("frame")
         button.connect("clicked", callback)
         return button
 
@@ -266,6 +290,10 @@ class Popup:
             #pop-ai textview, #pop-ai textview text {
                 background-color: #222222;
                 color: #eeeeee;
+                caret-color: #ffffff;
+            }
+            #pop-ai textview {
+                -GtkWidget-cursor-aspect-ratio: 0.06;
             }
             #pop-ai textview text selection {
                 background-color: #d6e4ff;
@@ -301,10 +329,14 @@ class Popup:
                 padding: 0;
                 color: #dddddd;
             }
-            #pop-ai button.close {
-                min-width: 38px;
-                min-height: 38px;
-                font-size: 20px;
+            #pop-ai button.frame {
+                min-width: 26px;
+                min-height: 26px;
+                padding: 0 2px;
+                font-size: 16px;
+            }
+            #pop-ai button.maximize {
+                font-size: 11px;
             }
             #pop-ai button:hover { background-color: #2e2e2e; }
         """)
@@ -325,6 +357,7 @@ class Popup:
             self._presented = True
             _live += 1
         self._fit_on_screen()
+        self._listen_for_wake()
         self.window.show_all()
         self._install_drag_cursor()
         self._focus_input()
@@ -348,6 +381,88 @@ class Popup:
                 timestamp = Gdk.CURRENT_TIME
             self.window.present_with_time(timestamp)
         self.composer.grab_focus()
+        return False
+
+    def _listen_for_wake(self) -> None:
+        """A second shortcut hides this window, or copies the selection and shows it."""
+        if self._wake_source:
+            return
+        self._wake_source = GLib.unix_signal_add(
+            GLib.PRIORITY_DEFAULT,
+            signal.SIGUSR1,
+            self._on_wake,
+        )
+
+    def _hide_window(self, _button=None) -> None:
+        """Withdraw the window.
+
+        Iconify marks it hidden, and this window is not in the taskbar, so
+        the window manager never clears that mark. Hiding can be shown again.
+        """
+        self.window.hide()
+
+    def _window_xid(self) -> int:
+        gdk_window = self.window.get_window()
+        if gdk_window is None:
+            return 0
+        try:
+            from gi.repository import GdkX11
+        except Exception:
+            return 0
+        getter = getattr(gdk_window, "get_xid", None)
+        if getter is None:
+            return 0
+        return int(getter())
+
+    def _on_wake(self) -> bool:
+        if self.closed:
+            return True
+        active_id, _instance, _klass = active_window()
+        if wake_should_hide(self.window.get_mapped(), active_id == self._window_xid()):
+            self._hide_window()
+            return True
+        self._fill_from_selection()
+        if not self.window.get_mapped():
+            self.window.show()
+        self._focus_input()
+        return True
+
+    def _fill_from_selection(self) -> None:
+        """Copy the focused window's selection into the input, before we take focus."""
+        try:
+            release_modifiers()
+            window_id, instance, klass = active_window()
+            if window_id and window_id == self._window_xid():
+                return
+            surface = classify_surface(
+                instance, klass, self.cfg.editable_wm_class, self.cfg.readonly_wm_class,
+            )
+            text, backup = capture_selection(surface, self.cfg.copy_wait_ms, window_id)
+            try:
+                if text and text.strip():
+                    self._set_composer(initial_text(text, self.cfg.prefix))
+            finally:
+                backup.restore()
+        except (X11Error, OSError):
+            return
+
+    def _toggle_maximize(self, _button) -> None:
+        if self._maximized:
+            self.window.unmaximize()
+            return
+        width, height = self.window.get_size()
+        if width > 1 and height > 1:
+            self._normal_size = (width, height)
+        self._set_maximized(True)
+        self.window.maximize()
+
+    def _set_maximized(self, maximized: bool) -> None:
+        self._maximized = maximized
+        self.maximize_button.set_label(MARK_RESTORE if maximized else MARK_MAXIMIZE)
+
+    def _on_window_state(self, _widget, event) -> bool:
+        if event.changed_mask & Gdk.WindowState.MAXIMIZED:
+            self._set_maximized(bool(event.new_window_state & Gdk.WindowState.MAXIMIZED))
         return False
 
     def _transcript_text(self) -> str:
@@ -413,11 +528,26 @@ class Popup:
     def _on_drag_press(self, _widget, event) -> bool:
         if event.button != 1 or event.type != Gdk.EventType.BUTTON_PRESS:
             return False
-        origin_x, origin_y = self.window.get_position()
-        self._drag_offset = (event.x_root - origin_x, event.y_root - origin_y)
+        if self._maximized:
+            self._drag_offset = self._restore_for_drag(event)
+        else:
+            origin_x, origin_y = self.window.get_position()
+            self._drag_offset = (event.x_root - origin_x, event.y_root - origin_y)
         if not self._grab_pointer(event.time):
             self._drag_offset = None
         return True
+
+    def _restore_for_drag(self, event) -> tuple[float, float]:
+        """Leave maximized mode with the pointer still over the title bar."""
+        width = self._normal_size[0] or self.cfg.width
+        bar_x = min(max(int(event.x), 0), max(width - 48, 0))
+        x = int(event.x_root) - bar_x
+        y = int(event.y_root) - int(event.y)
+        self._set_maximized(False)
+        self.window.unmaximize()
+        self.window.move(x, y)
+        self.user_moved = True
+        return (event.x_root - x, event.y_root - y)
 
     def _grab_pointer(self, time_ms: int) -> bool:
         display = Gdk.Display.get_default()
@@ -471,6 +601,9 @@ class Popup:
 
     def _on_size_allocate(self, _widget, allocation) -> None:
         self._round_corners(allocation.width, allocation.height)
+        if self._maximized or allocation.width < 2 or allocation.height < 2:
+            return
+        self._normal_size = (allocation.width, allocation.height)
 
     def _round_corners(self, width: int, height: int) -> None:
         if (width, height) == self._shaped or width < 4 or height < 4:
@@ -500,7 +633,7 @@ class Popup:
 
     def _fit_on_screen(self) -> bool:
         """Keep the whole window, including the input, inside the monitor work area."""
-        if self.closed or self.user_moved:
+        if self.closed or self.user_moved or self._maximized:
             return False
         display = Gdk.Display.get_default()
         if display is None:

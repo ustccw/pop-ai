@@ -41,9 +41,11 @@ def active_window() -> tuple[int, str, str]:
     try:
         root = disp.screen().root
         prop = root.get_full_property(disp.intern_atom("_NET_ACTIVE_WINDOW"), X.AnyPropertyType)
-        if prop is None or not prop.value:
+        window_id = int(prop.value[0]) if prop is not None and prop.value else 0
+        if window_id <= 0:
+            window_id = _focused_toplevel(disp)
+        if window_id <= 0:
             return 0, "", ""
-        window_id = int(prop.value[0])
         window = disp.create_resource_object("window", window_id)
         wm_class = window.get_full_property(disp.intern_atom("WM_CLASS"), X.AnyPropertyType)
         if wm_class is None or not wm_class.value:
@@ -56,6 +58,33 @@ def active_window() -> tuple[int, str, str]:
         return 0, "", ""
     finally:
         disp.close()
+
+
+def _focused_toplevel(disp) -> int:
+    """Top-level window that has the keyboard, when the active-window hint is empty."""
+    try:
+        focus = disp.get_input_focus().focus
+    except Exception:
+        return 0
+    if focus is None:
+        return 0
+    root = disp.screen().root
+    window = focus
+    seen: set[int] = set()
+    chosen = 0
+    while window is not None and window.id not in seen and window.id != root.id:
+        seen.add(window.id)
+        try:
+            wm_class = window.get_full_property(disp.intern_atom("WM_CLASS"), X.AnyPropertyType)
+        except Exception:
+            wm_class = None
+        if wm_class is not None and wm_class.value:
+            chosen = int(window.id)
+        try:
+            window = window.query_tree().parent
+        except Exception:
+            break
+    return chosen
 
 
 def pointer_position() -> tuple[int, int]:
@@ -105,8 +134,32 @@ def write_clipboard(text: str) -> None:
     proc.wait(timeout=2)
 
 
-def send_key(combo: str) -> None:
+def send_key(combo: str, window_id: int = 0) -> None:
+    """Send a key chord. Focus window_id first when it is known."""
+    if window_id > 0:
+        _run(["xdotool", "windowfocus", "--sync", str(window_id)])
     _run(["xdotool", "key", "--clearmodifiers", combo])
+
+
+def copied_text(before: str, after: str) -> str | None:
+    """Text written by a copy shortcut. Unchanged or blank text is not a copy."""
+    if not after.strip():
+        return None
+    if after.replace("\r\n", "\n") == before.replace("\r\n", "\n"):
+        return None
+    return after
+
+
+def terminal_copied_selection(clipboard: str, primary: str) -> str | None:
+    """Selection a terminal program already copied on highlight.
+
+    Claude Code writes the double-clicked word to the clipboard and to
+    PRIMARY together. The two matching is that selection. A later
+    Ctrl+Shift+C does not change them again.
+    """
+    if not clipboard.strip() or not same_text(clipboard, primary):
+        return None
+    return clipboard
 
 
 class ClipboardBackup:
@@ -248,12 +301,11 @@ def primary_owner_in_window(window_id: int) -> bool:
 
 
 def _copy_via_keyboard(backup: ClipboardBackup, copy_wait_ms: int, combo: str = "ctrl+c") -> str | None:
-    """Ask the focused editable widget for its selection.
+    """Ask the focused window to copy its selection.
 
-    PRIMARY is not used here. It can still hold an older selection from
-    another window. A sentinel is written, then Ctrl+C. Text that replaces
-    the sentinel is kept. The previous clipboard is kept only when that
-    replacement happened, so an untouched clipboard is not a selection.
+    A sentinel is written, then the copy shortcut is sent. Text that
+    replaces the sentinel is kept. When the shortcut copies nothing, the
+    previous clipboard is restored and the result is empty.
     """
     token = f"\u2063pop-ai-{os.getpid()}-{time.time_ns()}\u2063"
     backup.mark_dirty()
@@ -277,217 +329,33 @@ def _copy_via_keyboard(backup: ClipboardBackup, copy_wait_ms: int, combo: str = 
     return None
 
 
-def _window_pid(window_id: int) -> int:
-    if window_id <= 0:
-        return 0
-    try:
-        disp = xdisplay.Display()
-    except Exception:
-        return 0
-    try:
-        window = disp.create_resource_object("window", window_id)
-        prop = window.get_full_property(disp.intern_atom("_NET_WM_PID"), X.AnyPropertyType)
-        if prop is None or not prop.value:
-            return 0
-        return int(prop.value[0])
-    except Exception:
-        return 0
-    finally:
-        disp.close()
+def _copy_terminal(backup: ClipboardBackup, copy_wait_ms: int, window_id: int) -> str | None:
+    """Read a terminal selection.
 
-
-def highlighted_text(count: int, text: str) -> str | None:
-    """Return text only when the terminal reports a live highlight."""
-    if count <= 0 or not text.strip():
-        return None
-    return text
-
-
-def live_terminal_text(accessible: str, primary: str, owner_matches: bool) -> str | None:
-    """Text of a highlight that accessibility already confirmed.
-
-    The accessible text snapshot is often shorter than the scrollback, so
-    its offsets come back empty. The terminal still stored the highlight
-    on PRIMARY. That PRIMARY is used only for a confirmed highlight, and
-    only while this terminal owns it.
+    Some programs write the highlight to the clipboard and PRIMARY as soon
+    as it is made. That pair is returned as-is. Otherwise Ctrl+Shift+C is
+    sent, and only text that appears afterwards is kept.
     """
-    if accessible.strip():
-        return accessible
-    if owner_matches and primary.strip():
-        return primary
-    return None
-
-
-def _window_title(window_id: int) -> str:
-    if window_id <= 0:
-        return ""
-    try:
-        disp = xdisplay.Display()
-    except Exception:
-        return ""
-    try:
-        window = disp.create_resource_object("window", window_id)
-        for atom in ("_NET_WM_NAME", "WM_NAME"):
-            prop = window.get_full_property(disp.intern_atom(atom), X.AnyPropertyType)
-            if prop is None or not isinstance(prop.value, (bytes, bytearray)):
-                continue
-            title = prop.value.decode("utf-8", "replace").replace("\x00", "")
-            if title:
-                return title
-        return ""
-    except Exception:
-        return ""
-    finally:
-        disp.close()
-
-
-def _primary_owner_pid() -> int:
-    try:
-        disp = xdisplay.Display()
-    except Exception:
-        return 0
-    try:
-        owner = disp.get_selection_owner(disp.intern_atom("PRIMARY"))
-        owner_id = getattr(owner, "id", 0)
-        if not owner_id:
-            return 0
-        prop = owner.get_full_property(disp.intern_atom("_NET_WM_PID"), X.AnyPropertyType)
-        if prop is None or not prop.value:
-            return 0
-        return int(prop.value[0])
-    except Exception:
-        return 0
-    finally:
-        disp.close()
-
-
-def _accessible_selection(acc, atspi) -> tuple[int, str]:
-    """Return (selection count, accessible text). Text may be empty."""
-    count = atspi.Text.get_n_selections(acc)
-    if count <= 0:
-        return 0, ""
-    try:
-        span = atspi.Text.get_selection(acc, 0)
-        start = int(span.start_offset)
-        end = int(span.end_offset)
-        if end < start and end != -1:
-            start, end = end, start
-        if start < 0:
-            start = 0
-        text = atspi.Text.get_text(acc, start, end) or ""
-    except Exception:
-        text = ""
-    return count, text
-
-
-def _child_at(acc, index: int):
-    try:
-        return acc.get_child_at_index(index)
-    except Exception:
-        return None
-
-
-def _walk_roles(acc, atspi, role, depth: int, found: list) -> None:
-    if depth > 14:
-        return
-    try:
-        if acc.get_role() == role:
-            found.append(acc)
-            if role == atspi.Role.FRAME:
-                return
-    except Exception:
-        return
-    try:
-        count = acc.get_child_count()
-    except Exception:
-        return
-    for index in range(count):
-        child = _child_at(acc, index)
-        if child is not None:
-            _walk_roles(child, atspi, role, depth + 1, found)
-
-
-def _frame_for_window(app, atspi, title: str):
-    frames: list = []
-    _walk_roles(app, atspi, atspi.Role.FRAME, 0, frames)
-    if title:
-        for frame in frames:
-            try:
-                if (frame.get_name() or "") == title:
-                    return frame
-            except Exception:
-                continue
-    for frame in frames:
-        try:
-            if frame.get_state_set().contains(atspi.StateType.ACTIVE):
-                return frame
-        except Exception:
-            continue
-    return None
-
-
-def _showing_terminals(frame, atspi) -> list:
-    found: list = []
-    _walk_roles(frame, atspi, atspi.Role.TERMINAL, 0, found)
-    showing = []
-    for acc in found:
-        try:
-            if acc.get_state_set().contains(atspi.StateType.SHOWING):
-                showing.append(acc)
-        except Exception:
-            continue
-    return showing or found
-
-
-def terminal_selection(window_id: int) -> tuple[str, str | None]:
-    """Read the highlight in this terminal window.
-
-    Returns ("unseen", None) when this window has no accessible terminal.
-    Returns ("empty", None) when the visible terminal has no highlight.
-    Returns ("text", selection) when text is highlighted.
-
-    VTE drops the highlight without giving up PRIMARY, so a selection count
-    of zero means the highlight is gone. Nothing is typed into the terminal.
-    """
-    pid = _window_pid(window_id)
-    if pid <= 0:
-        return "unseen", None
-    try:
-        import gi
-
-        gi.require_version("Atspi", "2.0")
-        from gi.repository import Atspi
-    except Exception:
-        return "unseen", None
-    try:
-        desktop = Atspi.get_desktop(0)
-    except Exception:
-        return "unseen", None
-    app = None
-    for index in range(desktop.get_child_count()):
-        child = desktop.get_child_at_index(index)
-        if child is not None and child.get_process_id() == pid:
-            app = child
+    ok_clip, clip = read_text_selection("clipboard")
+    ok_primary, primary_before = read_text_selection("primary")
+    already = terminal_copied_selection(clip if ok_clip else "", primary_before if ok_primary else "")
+    if already is not None:
+        return already
+    send_key("ctrl+shift+c", window_id)
+    deadline = time.monotonic() + (copy_wait_ms / 1000)
+    while True:
+        ok_clip, clip = read_text_selection("clipboard")
+        ok_primary, primary = read_text_selection("primary")
+        copied = copied_text(backup.original, clip) if ok_clip else None
+        if copied is None and ok_primary:
+            copied = copied_text(primary_before, primary)
+        if copied is not None:
+            backup.mark_dirty()
+            return copied
+        if time.monotonic() >= deadline:
             break
-    if app is None:
-        return "unseen", None
-    frame = _frame_for_window(app, Atspi, _window_title(window_id))
-    if frame is None:
-        return "empty", None
-    for acc in _showing_terminals(frame, Atspi):
-        try:
-            count, accessible = _accessible_selection(acc, Atspi)
-        except Exception:
-            continue
-        if count <= 0:
-            continue
-        text = live_terminal_text(accessible, "", False)
-        if text:
-            return "text", text
-        ok, primary = read_text_selection("primary")
-        text = live_terminal_text("", primary if ok else "", _primary_owner_pid() == pid)
-        return "text", text
-    return "empty", None
+        time.sleep(0.05)
+    return None
 
 
 def capture_selection(
@@ -497,18 +365,16 @@ def capture_selection(
 ) -> tuple[str | None, ClipboardBackup]:
     """Read a real selection. An empty selection stays empty.
 
-    Terminals keep PRIMARY after the highlight is gone, so that text is
-    not used. The accessible selection is used instead, and only while a
-    highlight exists. Other read-only windows are read from PRIMARY. A
-    clipboard helper may leave the clipboard there; that copy is ignored.
-    Editors copy the current line when nothing is selected. That line is
-    ignored unless PRIMARY holds the same text.
+    A terminal program may already have copied the highlight onto both the
+    clipboard and PRIMARY. That pair is the selection. Otherwise Ctrl+Shift+C
+    is sent, and only text that appears afterwards is kept. Other read-only
+    windows are read from PRIMARY. A clipboard helper may leave the clipboard
+    there; that copy is ignored. Editors copy the current line when nothing
+    is selected. That line is ignored unless PRIMARY holds the same text.
     """
     backup = ClipboardBackup().save()
     if surface == "terminal":
-        status, text = terminal_selection(window_id)
-        if status != "unseen":
-            return text, backup
+        return _copy_terminal(backup, copy_wait_ms, window_id), backup
     available, primary = read_text_selection("primary")
     primary_text = primary if available else ""
     if surface != "editable":

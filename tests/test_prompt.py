@@ -1,9 +1,10 @@
 import unittest
+from datetime import datetime
+from pathlib import Path
 
+from pop_ai.__main__ import pid_from_lock
 from pop_ai.config import load_config
 from pop_ai.deepseek import assistant_message, local_now, reminder_text, request_body, with_latest_reminder
-from datetime import datetime
-
 from pop_ai.prompt import (
     SEPARATOR,
     append_question,
@@ -14,15 +15,14 @@ from pop_ai.prompt import (
     session_filename,
     source_note,
 )
-from pathlib import Path
-
 from pop_ai.shortcuts import Conflict, conflict_message, display_hotkey, same_accelerator, without_accelerator
+from pop_ai.ui import wake_should_hide
 from pop_ai.windows import classify_surface
 from pop_ai.x11util import (
     accept_copied_text,
-    highlighted_text,
+    copied_text,
     is_unselected_line_copy,
-    live_terminal_text,
+    terminal_copied_selection,
     owner_is_within,
     primary_is_selection,
 )
@@ -135,21 +135,35 @@ class SelectionTests(unittest.TestCase):
         self.assertTrue(primary_is_selection("剪贴板", "剪贴板", True, True))
         self.assertTrue(primary_is_selection("划选的句子", "", False, False))
 
+    def test_terminal_copy_is_text_that_changed(self):
+        self.assertEqual(copied_text("旧", "划选的句子"), "划选的句子")
+        self.assertIsNone(copied_text("划选的句子", "划选的句子"))
+        self.assertIsNone(copied_text("旧", "  \n"))
+
+    def test_claude_double_click_is_already_on_both_clipboards(self):
+        self.assertEqual(terminal_copied_selection("后天", "后天"), "后天")
+        self.assertEqual(terminal_copied_selection("后天\n", "后天"), "后天\n")
+        self.assertIsNone(terminal_copied_selection("剪贴板", "另一段"))
+        self.assertIsNone(terminal_copied_selection("  ", "  "))
+
     def test_untouched_clipboard_is_not_a_copy(self):
         self.assertFalse(accept_copied_text("剪贴板", "剪贴板", True, False))
         self.assertTrue(accept_copied_text("剪贴板", "剪贴板", True, True))
         self.assertTrue(accept_copied_text("划选的句子", "剪贴板", True, False))
 
-    def test_terminal_without_highlight_is_empty(self):
-        self.assertIsNone(highlighted_text(0, "上次选中的文字"))
-        self.assertIsNone(highlighted_text(1, "  \n"))
-        self.assertEqual(highlighted_text(1, "当前高亮"), "当前高亮")
+class InstanceTests(unittest.TestCase):
+    def test_shortcut_hides_only_the_focused_popup(self):
+        self.assertTrue(wake_should_hide(True, True))
+        self.assertFalse(wake_should_hide(True, False))
+        self.assertFalse(wake_should_hide(False, False))
+        self.assertFalse(wake_should_hide(False, True))
 
-    def test_confirmed_highlight_can_come_from_primary(self):
-        self.assertEqual(live_terminal_text("划选的句子", "别的", False), "划选的句子")
-        self.assertEqual(live_terminal_text("", "划选的句子", True), "划选的句子")
-        self.assertIsNone(live_terminal_text("", "剪贴板", False))
-        self.assertIsNone(live_terminal_text(" \n", " \n", True))
+    def test_lock_text_is_a_pid(self):
+        self.assertEqual(pid_from_lock("4321\n"), 4321)
+        self.assertIsNone(pid_from_lock(""))
+        self.assertIsNone(pid_from_lock("nope"))
+        self.assertIsNone(pid_from_lock("0"))
+        self.assertIsNone(pid_from_lock("-3"))
 
 
 class WindowTests(unittest.TestCase):
@@ -233,7 +247,7 @@ class RequestTests(unittest.TestCase):
 
     def test_bundled_config(self):
         cfg = load_config()
-        self.assertEqual(cfg.prefix, "请解释")
+        self.assertEqual(cfg.prefix, "如何理解")
         self.assertEqual(cfg.hotkey, "<Super>p")
         self.assertEqual(cfg.model, "deepseek-flash")
         self.assertFalse(cfg.thinking)
