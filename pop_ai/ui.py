@@ -26,7 +26,7 @@ from pop_ai.prompt import (
     source_note,
 )
 from pop_ai.windows import classify_surface
-from pop_ai.x11util import X11Error, active_window, capture_selection, pointer_position, release_modifiers
+from pop_ai.x11util import active_window, capture_selection, pointer_position, release_modifiers
 
 HINT_IDLE = "Enter 发送，Shift+Enter 换行，Esc 关闭\n/save 保存会话，/clear 清除会话"
 HINT_WAIT = "正在回复，可先输入下一句\n回复后 Enter 发送，Esc 关闭"
@@ -38,13 +38,28 @@ MARK_RESTORE = "❐"
 _live = 0
 
 
-def wake_should_hide(mapped: bool, ours_focused: bool) -> bool:
-    """Hide only when this popup is on screen and already has the keyboard.
+def highlighted_for_input(transcript_selection: str, composer_selection: str) -> str | None:
+    """Highlighted text inside the popup. A blank selection is ignored.
 
+    The reply pane wins. A highlight only in the input is used when the
+    reply has none. The keyboard may already have left that pane: the
+    shortcut itself moves it, and the selection is still the highlight.
+    """
+    if transcript_selection.strip():
+        return transcript_selection
+    if composer_selection.strip():
+        return composer_selection
+    return None
+
+
+def wake_should_hide(mapped: bool, ours_focused: bool, has_highlight: bool = False) -> bool:
+    """Hide only when this popup is on screen, has the keyboard, and nothing is highlighted.
+
+    A highlight in the popup is placed into the input instead.
     A shortcut pressed in another window copies that window's selection and
     shows the popup, even if the popup was already visible beside it.
     """
-    return mapped and ours_focused
+    return mapped and ours_focused and not has_highlight
 
 
 class WrappingTextView(Gtk.TextView):
@@ -87,6 +102,7 @@ class Popup:
         self._maximized = False
         self._normal_size = (cfg.width, cfg.height)
         self._wake_source = 0
+        self._waking = False
 
         self.window = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
         self.window.set_name("pop-ai")
@@ -384,7 +400,7 @@ class Popup:
         return False
 
     def _listen_for_wake(self) -> None:
-        """A second shortcut hides this window, or copies the selection and shows it."""
+        """A second shortcut hides this window, fills it from a highlight, or copies another window."""
         if self._wake_source:
             return
         self._wake_source = GLib.unix_signal_add(
@@ -414,37 +430,97 @@ class Popup:
             return 0
         return int(getter())
 
+    def _selection_text(self, view: Gtk.TextView) -> str:
+        bounds = view.get_buffer().get_selection_bounds()
+        if not bounds:
+            return ""
+        return view.get_buffer().get_text(bounds[0], bounds[1], True)
+
+    def _popup_highlight(self) -> str | None:
+        """Highlighted text in this popup, whether or not that pane has the keyboard."""
+        return highlighted_for_input(
+            self._selection_text(self.transcript),
+            self._selection_text(self.composer),
+        )
+
+    def _clear_selection(self, view: Gtk.TextView) -> None:
+        """Drop a highlight after it has been copied into the input.
+
+        Leaving it in place would make the next shortcut fill again, so the
+        window could not be hidden while that text stayed selected.
+        """
+        buf = view.get_buffer()
+        bounds = buf.get_selection_bounds()
+        if bounds:
+            buf.place_cursor(bounds[1])
+
+    def _draft_from_other_window(self, our_xid: int) -> str | None:
+        """Selection from the focused window, as input text. GTK is not used.
+
+        An empty highlight returns at once. A copy key is sent only when a
+        highlight is already visible, and that wait stays off the UI thread.
+        """
+        release_modifiers()
+        window_id, instance, klass = active_window()
+        if window_id and window_id == our_xid:
+            return None
+        surface = classify_surface(
+            instance, klass, self.cfg.editable_wm_class, self.cfg.readonly_wm_class,
+        )
+        text, backup = capture_selection(
+            surface, self.cfg.copy_wait_ms, window_id, quick_empty=True,
+        )
+        try:
+            if text and text.strip():
+                return initial_text(text, self.cfg.prefix)
+            return None
+        finally:
+            backup.restore()
+
+    def _capture_async(self, our_xid: int) -> None:
+        draft = None
+        try:
+            draft = self._draft_from_other_window(our_xid)
+        except Exception:
+            # Still reveal the window. Leaving _waking set would drop later shortcuts.
+            draft = None
+        GLib.idle_add(self._reveal, draft)
+
+    def _reveal(self, draft: str | None) -> bool:
+        """Fill the input and take the keyboard. Called on the GTK thread."""
+        try:
+            if self.closed:
+                return False
+            if draft:
+                self._set_composer(draft)
+            if not self.window.get_mapped():
+                self.window.show()
+            self._focus_input()
+        finally:
+            self._waking = False
+        return False
+
     def _on_wake(self) -> bool:
-        if self.closed:
+        if self.closed or self._waking:
             return True
         active_id, _instance, _klass = active_window()
-        if wake_should_hide(self.window.get_mapped(), active_id == self._window_xid()):
+        ours = active_id == self._window_xid()
+        highlight = self._popup_highlight() if ours else None
+        if wake_should_hide(self.window.get_mapped(), ours, highlight is not None):
             self._hide_window()
             return True
-        self._fill_from_selection()
-        if not self.window.get_mapped():
-            self.window.show()
-        self._focus_input()
+        if highlight is not None:
+            self._set_composer(initial_text(highlight, self.cfg.prefix))
+            self._clear_selection(self.transcript)
+            self._clear_selection(self.composer)
+            if not self.window.get_mapped():
+                self.window.show()
+            self._focus_input()
+            return True
+        self._waking = True
+        our_xid = self._window_xid()
+        threading.Thread(target=self._capture_async, args=(our_xid,), daemon=True).start()
         return True
-
-    def _fill_from_selection(self) -> None:
-        """Copy the focused window's selection into the input, before we take focus."""
-        try:
-            release_modifiers()
-            window_id, instance, klass = active_window()
-            if window_id and window_id == self._window_xid():
-                return
-            surface = classify_surface(
-                instance, klass, self.cfg.editable_wm_class, self.cfg.readonly_wm_class,
-            )
-            text, backup = capture_selection(surface, self.cfg.copy_wait_ms, window_id)
-            try:
-                if text and text.strip():
-                    self._set_composer(initial_text(text, self.cfg.prefix))
-            finally:
-                backup.restore()
-        except (X11Error, OSError):
-            return
 
     def _toggle_maximize(self, _button) -> None:
         if self._maximized:

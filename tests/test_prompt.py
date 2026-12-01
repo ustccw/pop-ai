@@ -2,7 +2,7 @@ import unittest
 from datetime import datetime
 from pathlib import Path
 
-from pop_ai.__main__ import pid_from_lock
+from pop_ai.instance import pid_from_lock
 from pop_ai.config import load_config
 from pop_ai.deepseek import assistant_message, local_now, reminder_text, request_body, with_latest_reminder
 from pop_ai.prompt import (
@@ -16,7 +16,7 @@ from pop_ai.prompt import (
     source_note,
 )
 from pop_ai.shortcuts import Conflict, conflict_message, display_hotkey, same_accelerator, without_accelerator
-from pop_ai.ui import wake_should_hide
+from pop_ai.ui import highlighted_for_input, wake_should_hide
 from pop_ai.windows import classify_surface
 from pop_ai.x11util import (
     accept_copied_text,
@@ -25,6 +25,7 @@ from pop_ai.x11util import (
     terminal_copied_selection,
     owner_is_within,
     primary_is_selection,
+    re_show_is_empty,
 )
 
 
@@ -140,6 +141,16 @@ class SelectionTests(unittest.TestCase):
         self.assertIsNone(copied_text("划选的句子", "划选的句子"))
         self.assertIsNone(copied_text("旧", "  \n"))
 
+    def test_re_show_without_a_highlight_does_not_wait_for_a_copy(self):
+        self.assertTrue(re_show_is_empty("editable", "", "剪贴板", True, False))
+        self.assertTrue(re_show_is_empty("editable", "剪贴板", "剪贴板", True, False))
+        self.assertFalse(re_show_is_empty("editable", "划选", "剪贴板", True, False))
+        self.assertFalse(re_show_is_empty("editable", "划选", "划选", True, True))
+        self.assertTrue(re_show_is_empty("terminal", "", "剪贴板", True, False))
+        self.assertFalse(re_show_is_empty("terminal", "后天", "后天", True, False))
+        self.assertFalse(re_show_is_empty("terminal", "划选", "剪贴板", True, False))
+        self.assertFalse(re_show_is_empty("readonly", "划选", "剪贴板", True, False))
+
     def test_claude_double_click_is_already_on_both_clipboards(self):
         self.assertEqual(terminal_copied_selection("后天", "后天"), "后天")
         self.assertEqual(terminal_copied_selection("后天\n", "后天"), "后天\n")
@@ -152,11 +163,21 @@ class SelectionTests(unittest.TestCase):
         self.assertTrue(accept_copied_text("划选的句子", "剪贴板", True, False))
 
 class InstanceTests(unittest.TestCase):
-    def test_shortcut_hides_only_the_focused_popup(self):
-        self.assertTrue(wake_should_hide(True, True))
-        self.assertFalse(wake_should_hide(True, False))
+    def test_shortcut_hides_only_a_focused_popup_without_a_highlight(self):
+        self.assertTrue(wake_should_hide(True, True, False))
+        self.assertFalse(wake_should_hide(True, True, True))
+        self.assertFalse(wake_should_hide(True, False, False))
+        self.assertFalse(wake_should_hide(True, False, True))
         self.assertFalse(wake_should_hide(False, False))
         self.assertFalse(wake_should_hide(False, True))
+
+    def test_reply_highlight_fills_the_input(self):
+        self.assertEqual(highlighted_for_input("后天", ""), "后天")
+        self.assertEqual(highlighted_for_input("后天", "输入里的词"), "后天")
+        self.assertEqual(highlighted_for_input("", "输入里的词"), "输入里的词")
+        self.assertIsNone(highlighted_for_input("  \n", ""))
+        self.assertIsNone(highlighted_for_input("", " \n"))
+        self.assertIsNone(highlighted_for_input("", ""))
 
     def test_lock_text_is_a_pid(self):
         self.assertEqual(pid_from_lock("4321\n"), 4321)

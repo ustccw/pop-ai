@@ -102,9 +102,13 @@ def pointer_position() -> tuple[int, int]:
 
 
 def release_modifiers() -> None:
-    """Drop the hotkey modifiers so they are not still held for Ctrl+C."""
+    """Drop held modifiers so the copy shortcut is not Super+Ctrl+C.
+
+    The keys are released and left released. Putting Super back down
+    afterwards opens the activities overview and holds the popup back.
+    """
     _run([
-        "xdotool", "keyup",
+        "xdotool", "keyup", "--delay", "0",
         "Control_L", "Control_R", "Alt_L", "Alt_R",
         "Shift_L", "Shift_R", "Super_L", "Super_R",
     ])
@@ -135,10 +139,14 @@ def write_clipboard(text: str) -> None:
 
 
 def send_key(combo: str, window_id: int = 0) -> None:
-    """Send a key chord. Focus window_id first when it is known."""
+    """Send a key chord. Focus window_id first when it is known.
+
+    Modifiers stay as release_modifiers left them. Clearing them here
+    would press those keys again after the chord, including Super.
+    """
     if window_id > 0:
         _run(["xdotool", "windowfocus", "--sync", str(window_id)])
-    _run(["xdotool", "key", "--clearmodifiers", combo])
+    _run(["xdotool", "key", "--delay", "0", combo])
 
 
 def copied_text(before: str, after: str) -> str | None:
@@ -148,6 +156,28 @@ def copied_text(before: str, after: str) -> str | None:
     if after.replace("\r\n", "\n") == before.replace("\r\n", "\n"):
         return None
     return after
+
+
+def re_show_is_empty(
+    surface: str,
+    primary: str,
+    clipboard: str,
+    clipboard_known: bool,
+    owner_in_window: bool,
+) -> bool:
+    """True when a re-show has nothing to copy, so no copy key is sent.
+
+    The key would copy nothing, or an editor's current line, and the popup
+    would wait that out before appearing. A real highlight still uses the
+    key, so a stale PRIMARY is not pasted.
+    """
+    if surface == "terminal":
+        if terminal_copied_selection(clipboard if clipboard_known else "", primary) is not None:
+            return False
+        return not primary.strip()
+    if surface != "editable":
+        return False
+    return not primary_is_selection(primary, clipboard, clipboard_known, owner_in_window)
 
 
 def terminal_copied_selection(clipboard: str, primary: str) -> str | None:
@@ -362,6 +392,7 @@ def capture_selection(
     surface: str,
     copy_wait_ms: int,
     window_id: int = 0,
+    quick_empty: bool = False,
 ) -> tuple[str | None, ClipboardBackup]:
     """Read a real selection. An empty selection stays empty.
 
@@ -371,9 +402,19 @@ def capture_selection(
     windows are read from PRIMARY. A clipboard helper may leave the clipboard
     there; that copy is ignored. Editors copy the current line when nothing
     is selected. That line is ignored unless PRIMARY holds the same text.
+
+    quick_empty skips that copy key when nothing is highlighted. Bringing
+    the popup back would otherwise wait out a copy that copies nothing.
     """
     backup = ClipboardBackup().save()
     if surface == "terminal":
+        if quick_empty:
+            available, primary = read_text_selection("primary")
+            primary_text = primary if available else ""
+            if re_show_is_empty(
+                "terminal", primary_text, backup.original, backup.had_text, False,
+            ):
+                return None, backup
         return _copy_terminal(backup, copy_wait_ms, window_id), backup
     available, primary = read_text_selection("primary")
     primary_text = primary if available else ""
@@ -382,6 +423,10 @@ def capture_selection(
         if primary_is_selection(primary_text, backup.original, backup.had_text, owned):
             return primary_text, backup
         return None, backup
+    if quick_empty:
+        owned = primary_owner_in_window(window_id) if primary_text.strip() else False
+        if re_show_is_empty("editable", primary_text, backup.original, backup.had_text, owned):
+            return None, backup
     copied = _copy_via_keyboard(backup, copy_wait_ms)
     if copied is None:
         return None, backup

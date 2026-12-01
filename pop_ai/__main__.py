@@ -1,7 +1,8 @@
 """Entry point. A GNOME shortcut starts this, the window closes, the process exits.
 
-A second shortcut hides the popup when it has the keyboard. Otherwise it
-copies the current selection and shows the popup.
+A second shortcut hides the popup when it has the keyboard and nothing in
+it is highlighted. A highlight is placed in the input. Otherwise the
+shortcut copies the current selection and shows the popup.
 """
 
 from __future__ import annotations
@@ -13,12 +14,8 @@ import signal
 import sys
 from pathlib import Path
 
-from pop_ai.config import TomlError, load_config
-from pop_ai.prompt import initial_text
-from pop_ai.shortcuts import ShortcutError, confirm_replace, find_conflicts, install_shortcuts
-from pop_ai.windows import classify_surface
-from pop_ai.x11util import X11Error, active_window, capture_selection, release_modifiers
-from pop_ai import ui
+from pop_ai.instance import lock_path as _lock_path
+from pop_ai.instance import wake_running
 
 
 def _runtime_error() -> str | None:
@@ -28,24 +25,6 @@ def _runtime_error() -> str | None:
     if os.environ.get("XDG_SESSION_TYPE") != "x11":
         return "需要 X11 桌面。Ubuntu 22.04 和 24.04 请在登录界面选「Ubuntu on Xorg」。"
     return None
-
-
-def _lock_path() -> Path | None:
-    runtime = os.environ.get("XDG_RUNTIME_DIR")
-    if not runtime:
-        return None
-    return Path(runtime) / "pop-ai.lock"
-
-
-def pid_from_lock(text: str) -> int | None:
-    """Pid stored by the running popup. Empty or unreadable text has none."""
-    try:
-        pid = int(text.strip())
-    except ValueError:
-        return None
-    if pid <= 0:
-        return None
-    return pid
 
 
 def _lock():
@@ -65,23 +44,6 @@ def _lock():
     return fd
 
 
-def _wake_running() -> None:
-    """Ask the open popup to hide, or to copy the selection and show itself."""
-    path = _lock_path()
-    if path is None:
-        return
-    try:
-        pid = pid_from_lock(path.read_text(encoding="utf-8"))
-    except OSError:
-        return
-    if pid is None or pid == os.getpid():
-        return
-    try:
-        os.kill(pid, signal.SIGUSR1)
-    except OSError:
-        return
-
-
 def _fail(message: str) -> int:
     print(f"pop-ai: {message}", file=sys.stderr)
     return 1
@@ -90,10 +52,16 @@ def _fail(message: str) -> int:
 def _ask() -> int:
     held = _lock()
     if held is None:
-        _wake_running()
+        wake_running()
         return 0
     # Ignore the wake signal until the window is up. The default would exit.
     signal.signal(signal.SIGUSR1, signal.SIG_IGN)
+    from pop_ai.config import TomlError, load_config
+    from pop_ai.prompt import initial_text
+    from pop_ai.windows import classify_surface
+    from pop_ai.x11util import X11Error, active_window, capture_selection, release_modifiers
+    from pop_ai import ui
+
     try:
         cfg = load_config()
     except TomlError as exc:
@@ -119,6 +87,9 @@ def _ask() -> int:
 
 
 def _install() -> int:
+    from pop_ai.config import TomlError, load_config
+    from pop_ai.shortcuts import ShortcutError, confirm_replace, find_conflicts, install_shortcuts
+
     try:
         cfg = load_config()
     except TomlError as exc:
@@ -162,7 +133,10 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     parser = argparse.ArgumentParser(prog="pop-ai", description="弹出输入框，把文字发给模型，并把回复接在后面。")
     sub = parser.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("ask", help="打开输入框。窗口正被使用时收起；否则复制当前选区并弹出。有选区时在前面加上配置的前缀。")
+    sub.add_parser(
+        "ask",
+        help="打开输入框。窗口正被使用且没有划选时收起；划选的文字填入输入框；否则复制当前选区并弹出。有选区时在前面加上配置的前缀。",
+    )
     sub.add_parser("install-shortcuts", help="按配置文件把快捷键写进 GNOME")
     args = parser.parse_args(argv)
     if args.cmd == "install-shortcuts":

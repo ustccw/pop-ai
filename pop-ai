@@ -6,7 +6,22 @@ ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from pop_ai.__main__ import main
+
+def _wake_existing(argv: list[str]) -> bool:
+    """Signal a popup that is already running, before GTK is imported.
+
+    Importing GTK only delayed the signal. The open window does the work.
+    """
+    if len(argv) < 2 or argv[1] != "ask":
+        return False
+    from pop_ai.instance import wake_running
+
+    return wake_running()
+
 
 if __name__ == "__main__":
+    if _wake_existing(sys.argv):
+        sys.exit(0)
+    from pop_ai.__main__ import main
+
     sys.exit(main())
