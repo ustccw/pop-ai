@@ -553,19 +553,34 @@ class Popup:
         buf = self.transcript.get_buffer()
         buf.set_text(text)
         buf.place_cursor(buf.get_end_iter())
-        GLib.idle_add(self._scroll_transcript)
+
+    def _splice_transcript(self, start: int, end: int, replacement: str) -> None:
+        """Replace one slice. Text outside it, and the scroll offset, stay."""
+        buf = self.transcript.get_buffer()
+        mark = buf.create_mark(None, buf.get_iter_at_offset(start), True)
+        buf.delete(buf.get_iter_at_offset(start), buf.get_iter_at_offset(end))
+        buf.insert(buf.get_iter_at_mark(mark), replacement)
+        buf.delete_mark(mark)
+
+    def _replace_transcript(self, current: str, updated: str) -> None:
+        limit = min(len(current), len(updated))
+        index = 0
+        while index < limit and current[index] == updated[index]:
+            index += 1
+        self._splice_transcript(index, len(current), updated[index:])
+
+    def _apply_reply(self, start: int, end: int, body: str) -> None:
+        current = self._transcript_text()
+        try:
+            updated = finish_turn(current, start, end, body)
+        except ValueError:
+            updated = current + "\n" + plain_reply(body)
+        self._replace_transcript(current, updated)
 
     def _set_composer(self, text: str) -> None:
         buf = self.composer.get_buffer()
         buf.set_text(text)
         buf.place_cursor(buf.get_end_iter())
-
-    def _scroll_transcript(self) -> bool:
-        if self.closed:
-            return False
-        buf = self.transcript.get_buffer()
-        self.transcript.scroll_to_mark(buf.get_insert(), 0.0, True, 0.0, 1.0)
-        return False
 
     def _on_destroy(self, _widget) -> None:
         global _live
@@ -802,10 +817,11 @@ class Popup:
         if len(prompt) > self.cfg.max_chars:
             self.hint.set_text(f"超过 {self.cfg.max_chars} 字，未发送。")
             return
-        updated, start, end = append_question(self._transcript_text(), prompt)
+        current = self._transcript_text()
+        updated, start, end = append_question(current, prompt)
         self.waiting = (start, end)
         self.loading = True
-        self._set_transcript(updated)
+        self._replace_transcript(current, updated)
         self._set_composer("")
         self.hint.set_text(HINT_WAIT)
         self.messages.append({"role": "user", "content": prompt})
@@ -863,11 +879,7 @@ class Popup:
         else:
             body = payload[1]
             self.messages.append(payload[2])
-        try:
-            updated = finish_turn(self._transcript_text(), start, end, body)
-        except ValueError:
-            updated = self._transcript_text() + "\n" + plain_reply(body)
-        self._set_transcript(updated)
+        self._apply_reply(start, end, body)
         self._set_idle_hint()
         if not self.composer.has_focus():
             self.composer.grab_focus()
